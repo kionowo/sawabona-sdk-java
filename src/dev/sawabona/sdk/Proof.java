@@ -13,9 +13,13 @@ import java.lang.invoke.MethodHandle;
  * (libsawabona_proof_ffi) using the Foreign Function &amp; Memory API. The proof
  * is byte-identical to every other SDK because it is the same kernel code.
  *
- * The native library is loaded from {@code -Dsawabona.ffi.lib=/path/to/libsawabona_proof_ffi.so}
- * when that property is set, otherwise by its mapped name through the OS loader
- * ({@code LD_LIBRARY_PATH} on Linux). {@code java.library.path} is not consulted.
+ * The native library is found by {@link NativeLoader}: the file named by
+ * {@code -Dsawabona.ffi.lib=<path>} when that property is set, otherwise the
+ * copy the jar carries for this platform, otherwise the OS loader by the mapped
+ * name. {@code java.library.path} is not consulted.
+ *
+ * <p>The kernel is opened once, by this class's static initialiser; the JVM's
+ * class initialisation makes that load single and thread-safe.
  */
 final class Proof {
 
@@ -41,16 +45,11 @@ final class Proof {
     static final int PROOF_VERSION = Versions.CURRENT;
 
     private static final Linker LINKER = Linker.nativeLinker();
-    private static final SymbolLookup LIB = openLib();
-
-    // FFM's libraryLookup uses the OS loader (dlopen), not java.library.path.
-    // Accept an explicit path via -Dsawabona.ffi.lib=/path/libsawabona_proof_ffi.so;
-    // otherwise fall back to the mapped name resolved from LD_LIBRARY_PATH / system dirs.
-    private static SymbolLookup openLib() {
-        String explicit = System.getProperty("sawabona.ffi.lib");
-        String target = explicit != null ? explicit : System.mapLibraryName("sawabona_proof_ffi");
-        return SymbolLookup.libraryLookup(target, Arena.global());
-    }
+    // An UnsatisfiedLinkError from here propagates as is (an Error is not
+    // wrapped in ExceptionInInitializerError), with a message naming the
+    // platform and what was tried.
+    private static final NativeLoader.Loaded LOADED = NativeLoader.load();
+    private static final SymbolLookup LIB = LOADED.lookup();
 
     // The descriptor must match sawabona-proof-ffi/include/sawabona_proof.h
     // exactly. FFM checks nothing against the library: a descriptor with one
@@ -84,6 +83,12 @@ final class Proof {
     /** Result of a proof computation; {@code gpv} is null when not required. */
     record Result(String proof, String gpv) {}
 
+    /** Where the loaded kernel came from; a diagnostic. */
+    static NativeLoader.Source source() { return LOADED.source(); }
+
+    /** The path (or, from the OS loader, the name) the kernel was opened from; a diagnostic. */
+    static String location() { return LOADED.location(); }
+
     /** The ABI generation the loaded library reports. */
     static int abiVersion() {
         try {
@@ -111,10 +116,10 @@ final class Proof {
                     + "; upgrade the Sawabona SDK");
         }
         try (Arena arena = Arena.ofConfined()) {
-            MemorySegment lk = arena.allocateUtf8String(licenseKey);
-            MemorySegment dh = arena.allocateUtf8String(deviceHash);
-            MemorySegment ci = arena.allocateUtf8String(challengeId);
-            MemorySegment ops = arena.allocateUtf8String(opsJson);
+            MemorySegment lk = arena.allocateFrom(licenseKey);
+            MemorySegment dh = arena.allocateFrom(deviceHash);
+            MemorySegment ci = arena.allocateFrom(challengeId);
+            MemorySegment ops = arena.allocateFrom(opsJson);
             MemorySegment outProof = arena.allocate(ValueLayout.ADDRESS);
             MemorySegment outGpv = arena.allocate(ValueLayout.ADDRESS);
             MemorySegment outErr = arena.allocate(ValueLayout.ADDRESS);
@@ -140,7 +145,7 @@ final class Proof {
     /** Copy a kernel-owned C string into a Java String and free it; null-safe. */
     private static String takeString(MemorySegment ptr) {
         if (ptr == null || ptr.address() == 0) return null;
-        String s = ptr.reinterpret(Long.MAX_VALUE).getUtf8String(0);
+        String s = ptr.reinterpret(Long.MAX_VALUE).getString(0);
         try { STRING_FREE.invoke(ptr); } catch (Throwable ignore) { /* best effort */ }
         return s;
     }

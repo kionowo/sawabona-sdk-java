@@ -1,0 +1,327 @@
+name: Maven Central publish
+
+# Tag-triggered. Checks that the tag, pom.xml and the release notes agree,
+# tests the SDK on the oldest and the newest supported JDK, packages it once,
+# runs that jar on every platform it carries a kernel for, then publishes to
+# Maven Central (dev.sawabona:sawabona-sdk) and creates the GitHub release
+# with the version's notes and the jars.
+#
+# Dispatched by hand it defaults to a dry run: everything up to the consumer
+# smoke tests, nothing published. Publishing also needs the `release`
+# environment, which deploys only from tags v* and waits for its required
+# reviewer, so a dispatch with dry_run off works from a tag only.
+#
+# The proof kernel is NOT built here. The jar carries the libraries of the
+# sawabona-proof-ffi release pom.xml names, downloaded at build time and
+# checked against that release's SHA256SUMS, whose own SHA-256 pom.xml pins
+# (scripts/fetch-natives.sh). Moving to another kernel release is a reviewed
+# change to those two pom.xml lines.
+#
+# The engine repository is read for test inputs only, sparse: its conformance
+# vectors and its offline-token Known-Answer Test.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build, test, package and smoke-test; publish nothing'
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # A push of a tag publishes; a dispatch publishes only with dry_run off.
+  PUBLISH: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+  # The JDK the published jar is built with; it compiles for release 22.
+  BUILD_JDK: '25'
+
+jobs:
+  # Before anything is built: the tag names a version, that version is the one
+  # pom.xml declares and the README installs, and docs/RELEASE-NOTES-<version>.md
+  # exists. A mismatch fails here, in seconds, and nothing is published.
+  notes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.notes.outputs.version }}
+      path: ${{ steps.notes.outputs.path }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The version's own release notes
+        id: notes
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          declared=$(python3 -c 'import xml.etree.ElementTree as E; print(E.parse("pom.xml").getroot().find("{http://maven.apache.org/POM/4.0.0}version").text.strip())')
+          if [ "$REF_TYPE" = tag ]; then
+            [ "$REF_NAME" = "v$declared" ] || {
+              echo "::error::tag $REF_NAME, but pom.xml declares version $declared"; exit 1; }
+          elif [ "$PUBLISH" = true ]; then
+            echo "::error::publishing needs a tag v$declared; dispatch from the tag, or keep dry_run on"; exit 1
+          fi
+          case "$declared" in
+            *-SNAPSHOT) echo "::error::pom.xml declares a SNAPSHOT ($declared)"; exit 1 ;;
+          esac
+          grep -Fq "<version>$declared</version>" README.md || {
+            echo "::error::README.md does not install version $declared"; exit 1; }
+          grep -Fq "dev.sawabona:sawabona-sdk:$declared" README.md || {
+            echo "::error::README.md's Gradle coordinates are not $declared"; exit 1; }
+          path="docs/RELEASE-NOTES-$declared.md"
+          [ -s "$path" ] || {
+            echo "::error::$path is missing or empty: write the release notes for $declared before tagging"; exit 1; }
+          echo "version=$declared" >> "$GITHUB_OUTPUT"
+          echo "path=$path" >> "$GITHUB_OUTPUT"
+          echo "version $declared, notes $path, publish=$PUBLISH"
+
+  # Every suite, against the kernel the jar carries, on the oldest and the
+  # newest supported JDK; `mvn verify` also runs the packaged jar (JarSmoke).
+  test:
+    needs: notes
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['22', '25']
+    steps:
+      # The layout the suites expect: ../sawabona beside this repository.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: sawabona-sdk-java
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: kionowo/sawabona
+          ref: main
+          path: sawabona
+          persist-credentials: false
+          sparse-checkout: |
+            docs/security
+            tests/conformance/sawabona-sdk
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+          cache-dependency-path: sawabona-sdk-java/pom.xml
+
+      - name: Build and test
+        working-directory: sawabona-sdk-java
+        run: mvn -B -ntp verify
+
+  # One set of artefacts, built once with the release JDK: the jar, its
+  # sources and javadoc jars, and the pom. The jar is what the smoke matrix
+  # runs; the publish job rebuilds and checks it is byte for byte this one.
+  package:
+    needs: [notes, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.BUILD_JDK }}
+          cache: maven
+
+      - name: Package
+        run: mvn -B -ntp -P release -Dgpg.skip -DskipTests verify
+
+      - name: Check the jar
+        env:
+          VERSION: ${{ needs.notes.outputs.version }}
+        run: |
+          set -euo pipefail
+          jar="target/sawabona-sdk-$VERSION.jar"
+          for f in "$jar" "target/sawabona-sdk-$VERSION-sources.jar" "target/sawabona-sdk-$VERSION-javadoc.jar"; do
+            [ -s "$f" ] || { echo "::error::$f was not built"; exit 1; }
+          done
+          contents=$(unzip -Z1 "$jar")
+          echo "$contents" | grep -v '\.class$'
+          for f in META-INF/LICENSE META-INF/NOTICE \
+                   native/linux-x86_64/libsawabona_proof_ffi.so \
+                   native/linux-aarch64/libsawabona_proof_ffi.so \
+                   native/macos-x86_64/libsawabona_proof_ffi.dylib \
+                   native/macos-aarch64/libsawabona_proof_ffi.dylib \
+                   native/windows-x86_64/sawabona_proof_ffi.dll \
+                   dev/sawabona/sdk/Client.class dev/sawabona/sdk/NativeLoader.class \
+                   dev/sawabona/sdk/billing/BillingClient.class; do
+            grep -qx "$f" <<<"$contents" || { echo "::error::$f is not in the jar"; exit 1; }
+          done
+          [ "$(grep -c '^native/.*\.\(so\|dylib\|dll\)$' <<<"$contents")" = 5 ] || {
+            echo "::error::the jar does not carry exactly five kernels"; exit 1; }
+          if grep -E 'Test|JarSmoke' <<<"$contents"; then
+            echo "::error::test classes in the jar"; exit 1
+          fi
+          unzip -p "$jar" META-INF/NOTICE > "$RUNNER_TEMP/NOTICE"
+          grep -q 'Sawabona proof kernel' "$RUNNER_TEMP/NOTICE" || {
+            echo "::error::META-INF/NOTICE does not carry the kernel's notice"; exit 1; }
+          # Class files for Java 22 (major version 66), no preview minor version.
+          unzip -p "$jar" dev/sawabona/sdk/Proof.class > "$RUNNER_TEMP/Proof.class"
+          magic=$(head -c 8 "$RUNNER_TEMP/Proof.class" | od -An -tx1 | tr -d ' \n')
+          [ "$magic" = cafebabe00000042 ] || {
+            echo "::error::Proof.class starts $magic, not a plain Java 22 class file"; exit 1; }
+          mkdir -p dist
+          cp "$jar" "target/sawabona-sdk-$VERSION-sources.jar" "target/sawabona-sdk-$VERSION-javadoc.jar" dist/
+          cp pom.xml "dist/sawabona-sdk-$VERSION.pom"
+          (cd dist && sha256sum ./* | tee SHA256SUMS)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: maven-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  # The packaged jar, as a user gets it, on each platform it carries a kernel
+  # for: no -Dsawabona.ffi.lib, nothing on the loader path. JarSmoke loads the
+  # bundled kernel and reproduces the golden known-answer proof, then the
+  # extracted copy must be gone once the JVM has exited (except on Windows,
+  # which cannot delete a loaded DLL).
+  smoke:
+    needs: [notes, package]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['22', '25']
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-latest]
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+          - os: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - os: macos-15
+            platform: macos-aarch64
+          - os: macos-15-intel
+            platform: macos-x86_64
+          - os: windows-latest
+            platform: windows-x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            test/JarSmoke.java
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: maven-dist
+          path: dist
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+
+      - name: Run the jar's kernel
+        shell: bash
+        env:
+          VERSION: ${{ needs.notes.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+          SEP: ${{ runner.os == 'Windows' && ';' || ':' }}
+        run: |
+          set -euo pipefail
+          jar="dist/sawabona-sdk-$VERSION.jar"
+          javac -cp "$jar" -d smoke test/JarSmoke.java
+          # Exactly as a user runs it: no -D, no native-access flag (a warning only).
+          java -cp "$jar${SEP}smoke" dev.sawabona.sdk.JarSmoke "$PLATFORM" | tee smoke.log
+          location=$(sed -n 's/^location=//p' smoke.log)
+          [ -n "$location" ] || { echo "::error::JarSmoke did not report where it loaded the kernel from"; exit 1; }
+          if [ "$RUNNER_OS" != Windows ]; then
+            [ ! -e "$location" ] || { echo "::error::$location was not deleted at exit"; exit 1; }
+            [ ! -e "$(dirname "$location")" ] || { echo "::error::$(dirname "$location") was not deleted at exit"; exit 1; }
+          fi
+
+  publish:
+    needs: [notes, test, package, smoke]
+    if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: maven-dist
+          path: packaged
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.BUILD_JDK }}
+          server-id: central
+          server-username: MAVEN_CENTRAL_USERNAME
+          server-password: MAVEN_CENTRAL_PASSWORD
+          gpg-private-key: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+
+      # The build is reproducible (pom.xml pins the output timestamp and the
+      # kernel): what is signed and uploaded must be the jar the smoke matrix ran.
+      - name: Rebuild and compare with the tested jar
+        env:
+          VERSION: ${{ needs.notes.outputs.version }}
+        run: |
+          set -euo pipefail
+          mvn -B -ntp -P release -Dgpg.skip -DskipTests verify
+          built=$(sha256sum "target/sawabona-sdk-$VERSION.jar" | cut -d' ' -f1)
+          tested=$(sha256sum "packaged/sawabona-sdk-$VERSION.jar" | cut -d' ' -f1)
+          [ "$built" = "$tested" ] || {
+            echo "::error::the rebuilt jar ($built) is not the tested one ($tested)"; exit 1; }
+          echo "rebuilt jar = tested jar ($built)"
+
+      # Signs every artefact and uploads them to the Central Portal, then
+      # waits until Central reports them published (waitMaxTime in pom.xml).
+      - name: Deploy to Maven Central
+        run: mvn -B -ntp -P release -DskipTests deploy
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+
+  github-release:
+    needs: [notes, package, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: maven-dist
+          path: dist
+
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: sawabona-sdk ${{ needs.notes.outputs.version }}
+          body_path: ${{ needs.notes.outputs.path }}
+          files: dist/*
+          draft: false
+          generate_release_notes: false

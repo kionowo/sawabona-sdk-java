@@ -203,7 +203,6 @@ public class SawabonaTest {
         String cp = System.getProperty("java.class.path");
         List<String> cmd = new ArrayList<>();
         cmd.add(javaBin);
-        cmd.add("--enable-preview");
         cmd.add("--enable-native-access=ALL-UNNAMED");
         String ffi = System.getProperty("sawabona.ffi.lib");
         if (ffi != null) cmd.add("-Dsawabona.ffi.lib=" + ffi);

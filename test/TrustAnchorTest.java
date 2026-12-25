@@ -210,7 +210,7 @@ public final class TrustAnchorTest {
 
     static Map<String,String> probe(Map<String,String> env) throws Exception {
         String java = ProcessHandle.current().info().command().orElse("java");
-        ProcessBuilder pb = new ProcessBuilder(java, "--enable-preview", "-cp",
+        ProcessBuilder pb = new ProcessBuilder(java, "-cp",
                 System.getProperty("java.class.path"), TrustAnchorTest.class.getName(), PROBE);
         pb.environment().remove("SAWABONA_ENVIRONMENT");
         pb.environment().remove("ENVIRONMENT");

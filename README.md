@@ -4,44 +4,107 @@ A Java client for the [Sawabona](https://sawabona.dev) licensing platform.
 
 The geometric proof is computed by the shared `sawabona-proof` kernel through
 its C ABI (`libsawabona_proof_ffi`) using the Foreign Function & Memory API —
-**the same code** every other SDK runs — so proofs are byte-identical. HTTP
-(`java.net.http`), HMAC/SHA-256 (`javax.crypto` / `MessageDigest`), Base64 and a
-tiny built-in JSON parser are all from the JDK; the SDK has **no third-party
-dependencies**.
+**the same code** every other SDK runs — so proofs are byte-identical. The jar
+carries the kernel for every supported platform. HTTP (`java.net.http`),
+HMAC/SHA-256 (`javax.crypto` / `MessageDigest`), Base64 and a tiny built-in
+JSON parser are all from the JDK; the SDK has **no third-party dependencies**.
+
+## Install
+
+Maven:
+
+```xml
+<dependency>
+  <groupId>dev.sawabona</groupId>
+  <artifactId>sawabona-sdk</artifactId>
+  <version>0.1.0</version>
+</dependency>
+```
+
+Gradle (Kotlin DSL):
+
+```kotlin
+implementation("dev.sawabona:sawabona-sdk:0.1.0")
+```
+
+Gradle (Groovy DSL):
+
+```groovy
+implementation 'dev.sawabona:sawabona-sdk:0.1.0'
+```
+
+Nothing else to install: the native proof kernel is inside the jar.
 
 ## Requirements
 
-- JDK 21. The binding uses the Foreign Function & Memory API as JDK 21
-  previews it, hence `--enable-preview` when compiling and when running (with
-  `--enable-native-access=ALL-UNNAMED`). Classes compiled with preview features
-  run only on the JDK release they were compiled for, and JDK 22 renamed part
-  of that API (`allocateUtf8String`), so JDK 22 and later do not build it as it
-  stands.
-- `libsawabona_proof_ffi` built from the `sawabona` repository. Point the SDK at
-  it with `-Dsawabona.ffi.lib=/path/to/libsawabona_proof_ffi.so`, or place it on
-  the OS loader path (`LD_LIBRARY_PATH` on Linux) and rely on the mapped name.
-  `java.library.path` is not consulted.
+- JDK 22 or later. The Foreign Function & Memory API the binding uses is final
+  from JDK 22; no preview flag is needed.
+- Grant the SDK native access: `--enable-native-access=ALL-UNNAMED` when it is
+  on the class path, `--enable-native-access=dev.sawabona.sdk` on the module
+  path (its automatic module name), or `Enable-Native-Access: ALL-UNNAMED` in
+  the manifest of an executable jar. Without it the JDK prints a warning the
+  first time the kernel is loaded, and the JDK has announced that a future
+  release will refuse instead.
 
-## Getting the source
+## Supported platforms
 
-It is not on Maven Central or any other package registry. The SDK binds the
-proof kernel, which is built from the engine's repository, so the two are
-checked out side by side — the Makefile looks
-for the engine at `../sawabona`:
+| Platform | Bundled library | Oldest system |
+|---|---|---|
+| Linux x86_64 | `native/linux-x86_64/libsawabona_proof_ffi.so` | glibc 2.28 (Debian 10, Ubuntu 18.10, RHEL 8, Amazon Linux 2023). Not musl (Alpine). |
+| Linux arm64 | `native/linux-aarch64/libsawabona_proof_ffi.so` | glibc 2.28, as above |
+| macOS x86_64 | `native/macos-x86_64/libsawabona_proof_ffi.dylib` | macOS 10.12 |
+| macOS arm64 | `native/macos-aarch64/libsawabona_proof_ffi.dylib` | macOS 11.0 |
+| Windows x86_64 | `native/windows-x86_64/sawabona_proof_ffi.dll` | Windows 10 |
+
+These are the libraries of the
+[`sawabona-proof-ffi` 0.1.0 release](https://github.com/kionowo/sawabona/releases/tag/sawabona-proof-ffi-v0.1.0),
+unchanged. On any other platform, build `libsawabona_proof_ffi` from the
+`sawabona` repository and name it with `-Dsawabona.ffi.lib` (below).
+`BillingClient` never loads the kernel, so a backend that uses only billing
+runs anywhere a JDK 22 does.
+
+### How the kernel is loaded
+
+Once per JVM, the first time a proof is computed, from the first of these that
+answers:
+
+1. **`-Dsawabona.ffi.lib=<path>`**, when set: that file and nothing else. If it
+   does not load, the SDK fails; it does not fall back to the copy in the jar.
+2. **The copy in the jar** for this platform. It is copied to a new directory
+   created for this JVM alone, `sawabona-ffi-<random>` (mode 0700 on Linux and
+   macOS), under `-Dsawabona.ffi.tmpdir` when set, otherwise `java.io.tmpdir`,
+   and loaded from there. The file and the directory are deleted when the JVM
+   exits normally. Windows cannot delete a DLL that is still loaded, so there
+   the copy stays in the temporary directory. Where the temporary directory is
+   mounted `noexec`, point `-Dsawabona.ffi.tmpdir` at one that is not.
+3. **The OS loader**, by the mapped name (`LD_LIBRARY_PATH` on Linux,
+   `DYLD_LIBRARY_PATH` on macOS, `PATH` on Windows). `java.library.path` is not
+   consulted.
+
+When none of them yields a library, the call throws `UnsatisfiedLinkError`
+with a message that names the platform (`os.name`, `os.arch`), lists the
+platforms the jar carries, and says how to supply a library.
+
+## From a checkout
+
+The build fetches the kernel archives of the `sawabona-proof-ffi` release named
+in `pom.xml`, checks them against that release's `SHA256SUMS` (whose own
+SHA-256 `pom.xml` pins), and puts the libraries in the jar. It needs JDK 22+,
+Maven 3.6.3+, `bash` and `curl`. Some suites read the engine's checkout beside
+this repository (`../sawabona`: the shared conformance vectors and the
+offline-token Known-Answer Test):
 
 ```sh
 git clone https://github.com/kionowo/sawabona.git
 git clone https://github.com/kionowo/sawabona-sdk-java.git
 cd sawabona-sdk-java
+mvn verify    # fetches and checks the kernel, runs every suite, smoke-tests the jar
 ```
 
-Cloned alone, `make` stops at `cd: can't cd to ../sawabona`. With the engine elsewhere, pass `SAWABONA_FFI_DIR=/path/to/sawabona` to `make`.
-
-## Build & test
-
-```sh
-make test     # builds the kernel C ABI, compiles, runs the KAT + offline checks
-```
+`make test` runs the same suites against a kernel built from source in
+`../sawabona` (Rust toolchain needed), passed with `-Dsawabona.ffi.lib`: that
+is how a kernel change is tested here before it is released. With the engine
+elsewhere, pass `SAWABONA_FFI_DIR=/path/to/sawabona` to `make`.
 
 ## Usage
 
@@ -307,6 +370,12 @@ except `http://` to a loopback address for a local engine — and even that is
 refused when `SAWABONA_ENVIRONMENT` is `production`, `prod` or `staging`. The optional `HttpClient` argument must not follow
 redirects.
 `make test-billing` runs the tests on their own.
+
+## Related SDKs
+
+Nine languages share the same kernel and surface; the list is in the engine's
+[SDK index](https://docs.sawabona.dev/SDKS/). The Python, Rust, TypeScript and
+Java SDKs are on PyPI, crates.io, npm and Maven Central.
 
 ## License
 
