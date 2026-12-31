@@ -15,7 +15,7 @@ import java.util.Map;
  * Mints Ed25519 entitlement envelopes for the tests, the way the engine does.
  *
  * A test that only ever sees the one golden envelope cannot ask what happens
- * when a claim is wrong — every refusal in comment 2 needs an envelope that is
+ * when a claim is wrong — every such refusal needs an envelope that is
  * perfectly signed and yet not ours.
  */
 final class SignedEnvelopes {
